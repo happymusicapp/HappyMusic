@@ -1596,6 +1596,54 @@ public class NativePlayerService extends Service {
         });
     }
 
+    public interface ResultCallback { void done(boolean ok); }
+
+    // Troca as faixas ANTES e DEPOIS da atual sem tocar nela (sem corte): é o que
+    // deixa aleatório, repetir, "A seguir" e a reposição da fila valerem na hora,
+    // inclusive com o app fechado. Só aplica se a faixa atual do player ainda for
+    // 'currentId' (senão o JS está desatualizado e deve recarregar a fila).
+    public void replaceQueueAround(final List<QueueItem> history, final List<QueueItem> upcoming,
+                                   final String currentId, final String repeatMode, final ResultCallback cb) {
+        postToMain(() -> {
+            boolean applied = false;
+            try {
+                if (player != null && !currentItems.isEmpty()) {
+                    int ci = player.getCurrentMediaItemIndex();
+                    MediaItem curItem = player.getCurrentMediaItem();
+                    if (ci >= 0 && ci < currentItems.size() && curItem != null && currentId != null
+                            && currentId.equals(curItem.mediaId)) {
+                        QueueItem cur = currentItems.get(ci);
+                        List<QueueItem> upPlayable = new ArrayList<>();
+                        List<MediaSource> upSources = buildSources(upcoming == null ? new ArrayList<QueueItem>() : upcoming, upPlayable);
+                        List<QueueItem> hiPlayable = new ArrayList<>();
+                        List<MediaSource> hiSources = buildSources(history == null ? new ArrayList<QueueItem>() : history, hiPlayable);
+
+                        if (ci + 1 < player.getMediaItemCount()) player.removeMediaItems(ci + 1, player.getMediaItemCount());
+                        if (ci > 0) player.removeMediaItems(0, ci);
+                        // A atual agora é o único item (índice 0).
+                        if (!upSources.isEmpty()) player.addMediaSources(upSources);
+                        if (!hiSources.isEmpty()) player.addMediaSources(0, hiSources);
+
+                        List<QueueItem> items = new ArrayList<>(hiPlayable);
+                        items.add(cur);
+                        items.addAll(upPlayable);
+                        currentItems = items;
+                        publishQueueIds();
+                        cachedIndex = hiPlayable.size();
+                        applyRepeatMode(repeatMode);
+                        PlaybackStore.saveQueue(this, currentItems, cachedIndex, repeatModeStr);
+                        possibleActionsUpdate = true; // "próxima"/"anterior" podem ter mudado
+                        update();
+                        applied = true;
+                    }
+                }
+            } catch (Exception e) {
+                android.util.Log.w("NativePlayerService", "replaceQueueAround falhou", e);
+            }
+            if (cb != null) cb.done(applied);
+        });
+    }
+
     // ── Normalização de volume ────────────────────────────────────
 
     // Ajusta o volume do player pra faixa que está tocando agora (e pede

@@ -225,7 +225,17 @@ public class NativePlayerPlugin extends Plugin {
         final double resumeSeconds = call.getDouble("resumeSeconds", 0.0);
         final long resumeMs = Math.round(resumeSeconds * 1000);
 
-        final JSArray itemsArray = call.getArray("items");
+        final List<NativePlayerService.QueueItem> queueItems = parseQueueItems(call.getArray("items"));
+
+        final String repeatMode = call.getString("repeatMode", "none");
+        final int startIndex = call.getInt("startIndex", 0);
+
+        ensureServiceThen(() -> service.loadQueueAndPlay(queueItems, startIndex, resumeMs, repeatMode));
+        call.resolve();
+    }
+
+    // JSArray de faixas -> lista de QueueItem (mesmo formato de load()).
+    private static List<NativePlayerService.QueueItem> parseQueueItems(JSArray itemsArray) {
         final List<NativePlayerService.QueueItem> queueItems = new ArrayList<>();
         if (itemsArray != null) {
             try {
@@ -254,12 +264,27 @@ public class NativePlayerPlugin extends Plugin {
                 Log.w(TAG, "Falha ao ler a fila enviada pro player nativo", e);
             }
         }
+        return queueItems;
+    }
 
+    // Troca histórico e próximas faixas sem interromper a atual. Resolve { ok }.
+    @PluginMethod
+    public void replaceQueueAround(PluginCall call) {
+        final List<NativePlayerService.QueueItem> history = parseQueueItems(call.getArray("history"));
+        final List<NativePlayerService.QueueItem> upcoming = parseQueueItems(call.getArray("upcoming"));
+        final String currentId = call.getString("currentId");
         final String repeatMode = call.getString("repeatMode", "none");
-        final int startIndex = call.getInt("startIndex", 0);
-
-        ensureServiceThen(() -> service.loadQueueAndPlay(queueItems, startIndex, resumeMs, repeatMode));
-        call.resolve();
+        if (service == null) {
+            JSObject r = new JSObject();
+            r.put("ok", false);
+            call.resolve(r);
+            return;
+        }
+        service.replaceQueueAround(history, upcoming, currentId, repeatMode, ok -> {
+            JSObject r = new JSObject();
+            r.put("ok", ok);
+            call.resolve(r);
+        });
     }
 
     // Normalização de volume: a configuração fica gravada no aparelho (não
