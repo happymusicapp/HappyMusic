@@ -502,6 +502,8 @@ const App = (() => {
       if (restored) {
         UI.updatePlayerTrack(restored);
         UI.setPlayState(Player.isPlaying());
+        UI.setShuffleState(Player.isShuffle());
+        UI.setRepeatState(Player.getRepeat());
         return;
       }
 
@@ -537,6 +539,8 @@ const App = (() => {
       const before = Player.getCurrentTrack()?.id || null;
       const track = await Player.syncWithNative(_tracks);
       if (!track) return;
+      UI.setShuffleState(Player.isShuffle());
+      UI.setRepeatState(Player.getRepeat());
       if (track.id !== before) UI.updatePlayerTrack(track);
       UI.setPlayState(Player.isPlaying());
       UI.setPlayingTrack(track.id);
@@ -1048,14 +1052,14 @@ const App = (() => {
     UI.el.btnTracksPlayAll?.addEventListener('click', () => {
       const list = _visibleTracks();
       if (!list.length) return;
-      if (Player.isShuffle()) { Player.toggleShuffle(); UI.setShuffleState(false); }
+      Player.setShuffle(false, { rebuild: false }); UI.setShuffleState(false);
       Player.loadQueue(list, 0, { loop: _activeFilterCount() > 0, skipUnavailable: true });
     });
 
     UI.el.btnTracksShuffle?.addEventListener('click', () => {
       const list = _visibleTracks();
       if (!list.length) return;
-      if (!Player.isShuffle()) { Player.toggleShuffle(); UI.setShuffleState(true); }
+      Player.setShuffle(true, { rebuild: false }); UI.setShuffleState(true);
       Player.loadQueue(list, Math.floor(Math.random() * list.length), { loop: _activeFilterCount() > 0, skipUnavailable: true });
     });
 

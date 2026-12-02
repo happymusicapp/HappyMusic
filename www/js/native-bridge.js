@@ -166,6 +166,17 @@
       catch (err) { console.warn('[NativeMedia] setRepeatMode falhou:', err); }
     },
 
+    // Troca histórico/próximas faixas SEM interromper a atual (aleatório, "A seguir",
+    // repetir, reposição da fila). true se aplicou; false se o nativo não está
+    // nessa faixa (ou é um app antigo sem o método) — aí o chamador recarrega.
+    async replaceQueueAround({ currentId, history, upcoming, repeatMode }) {
+      if (!plugin || typeof plugin.replaceQueueAround !== 'function') return false;
+      try {
+        const res = await plugin.replaceQueueAround({ currentId, history: history || [], upcoming: upcoming || [], repeatMode });
+        return !!(res && res.ok);
+      } catch (err) { console.warn('[NativeMedia] replaceQueueAround falhou:', err); return false; }
+    },
+
     // Lista das músicas baixadas: o player nativo sorteia uma delas quando a fila
     // atual não tem nada que toque sem internet (funciona com o app fechado).
     async setOfflinePool(items) {

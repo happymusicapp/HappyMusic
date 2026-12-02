@@ -1003,7 +1003,7 @@ const UI = (() => {
         const res = action === 'next' ? Player.playNext(track) : Player.addToQueue(track);
         if (res === 'current') showToast('Essa música já está tocando');
         else if (res === 'empty') { updatePlayerTrack(track); setPlayState(false); showToast('Música pronta pra tocar'); }
-        else showToast(action === 'next' ? 'Vai tocar a seguir' : 'Adicionada ao fim da fila');
+        else showToast(action === 'next' ? 'Vai tocar a seguir' : 'Adicionada à fila');
       }
       if (action === 'favorite') {
         const fav = Player.toggleFavorite(track.id);

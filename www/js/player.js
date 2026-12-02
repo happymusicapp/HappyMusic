@@ -151,6 +151,19 @@ const Player = (() => {
   // faixas, em vez de cair no modo rádio (_pickAutoContinueTracks) e
   // trazer músicas de fora dali. Setado via opts.loop em loadQueue().
   let _queueLoops   = false;
+
+  // Faixas que o usuário colocou na fila na mão ("Tocar a seguir" / "Adicionar
+  // à fila"). Elas ficam logo depois da atual, à frente do resto da lista —
+  // como no Spotify — em vez de irem pro fim de uma biblioteca de centenas de
+  // músicas (onde nunca tocavam). Só vale pra quem ainda está À FRENTE da atual
+  // (ver _pruneManual).
+  const _manualIds  = new Set();
+
+  // Edições da fila que o motor nativo ainda não recebeu (ver _afterQueueEdit).
+  let _nativeQueueDirty = false;
+  let _queueRefreshTimer = null;
+  let _queueEditSeq = 0; // sobe a cada edição: detecta edição feita enquanto uma sincronização estava no ar
+
   let _favorites    = new Set(JSON.parse(localStorage.getItem('hm_favorites') || '[]'));
 
   // Ponto (em segundos) pra retomar assim que a faixa restaurada por
@@ -185,7 +198,8 @@ const Player = (() => {
   // por outra (era isso que deixava o usuário sem entender nada).
   // Retorna true se a fila foi carregada, false se foi recusada.
   function loadQueue(tracks, startIndex = 0, opts = {}) {
-    let start = startIndex;
+    if (!Array.isArray(tracks) || !tracks.length) return false;
+    let start = (startIndex >= 0 && startIndex < tracks.length) ? startIndex : 0;
     let skippedTo = null;
 
     if (_isOffline() && tracks.length) {
@@ -211,6 +225,7 @@ const Player = (() => {
     _queue         = _shuffle ? _shuffled(tracks, start) : [...tracks];
     _index         = _shuffle ? 0 : start;
     _queueLoops    = !!opts.loop;
+    _manualIds.clear();
     _preloadedTrackId = null;
     _loadedTrackId = null;
     _play(0, { explicit: true, snapshot });
@@ -229,6 +244,7 @@ const Player = (() => {
     _originalQueue = [...tracks];
     _queue         = _shuffle ? _shuffled(tracks, startIndex) : [...tracks];
     _index         = _shuffle ? 0 : startIndex;
+    _manualIds.clear();
     _preloadedTrackId = null;
     _loadedTrackId = null; // faixa ainda não carregada de fato — só apertar play que buscamos a URL
   }
@@ -253,6 +269,10 @@ const Player = (() => {
       if (!track || track.isExternal || !_queue.length) return;
       localStorage.setItem(KEY_RESUME, JSON.stringify({
         ids:     _originalQueue.map(t => t.id),
+        // Com aleatório ligado a ORDEM de reprodução é diferente da original:
+        // sem guardá-la, reabrir o app embaralhava de novo e a fila mostrada
+        // deixava de bater com a que o player nativo já tinha carregada.
+        order:   _shuffle ? _queue.map(t => t.id) : undefined,
         trackId: track.id,
         time:    audio.currentTime || 0,
         loop:    _queueLoops,
@@ -276,27 +296,52 @@ const Player = (() => {
   // toca). Quando vem, ela vale mais que a salva pelo JS — o nativo pode ter
   // avançado várias faixas com o app fechado, sem o JS ficar sabendo.
   function _adoptNativeQueue(track, saved, pool, nativeIds) {
-    let list = [];
-    let idx  = -1;
-    let fromNative = false;
-    if (Array.isArray(nativeIds) && nativeIds.length) {
-      list = nativeIds.map(id => pool.find(t => t.id === id)).filter(Boolean);
-      idx  = list.findIndex(t => t.id === track.id);
-      fromNative = idx !== -1;
-    }
-    if (!fromNative) {
-      list = (saved?.ids || []).map(id => pool.find(t => t.id === id)).filter(Boolean);
-      idx  = list.findIndex(t => t.id === track.id);
-      if (idx === -1) { list = [track]; idx = 0; }
+    const byId   = id => pool.find(t => t.id === id);
+    const dedupe = arr => { const seen = new Set(); return arr.filter(t => !seen.has(t.id) && seen.add(t.id)); };
+    const hasTrack = arr => arr.some(t => t.id === track.id);
+
+    // Sem estado salvo, mantém o que o JS já sabia (antes isso zerava aleatório/repetir).
+    const shuffle = saved ? !!saved.shuffle : _shuffle;
+    const repeat  = saved ? ((saved.repeat === 'all' || saved.repeat === 'one') ? saved.repeat : 'none') : _repeat;
+    const loops   = saved ? !!saved.loop : _queueLoops;
+
+    const nativeList    = dedupe((Array.isArray(nativeIds) ? nativeIds : []).map(byId).filter(Boolean));
+    const savedOriginal = dedupe((saved?.ids   || []).map(byId).filter(Boolean));
+    const savedOrder    = dedupe((saved?.order || []).map(byId).filter(Boolean));
+
+    let original = null;
+    let order    = null;
+    if (hasTrack(savedOrder)) {                       // ordem exata de reprodução salva
+      order    = [...savedOrder];
+      original = hasTrack(savedOriginal) ? [...savedOriginal] : [...order];
+    } else if (hasTrack(savedOriginal)) {             // só a ordem original
+      original = [...savedOriginal];
+      if (!shuffle) order = [...original];
+      else if (hasTrack(nativeList)) {
+        // O nativo já tem uma ordem embaralhada: ela vem primeiro e o resto da
+        // lista (que ele não carregou) completa depois, também embaralhado.
+        const have = new Set(nativeList.map(t => t.id));
+        order = [...nativeList, ..._shuffleArray(original.filter(t => !have.has(t.id)))];
+      } else order = _shuffled(original, original.findIndex(t => t.id === track.id));
+    } else if (hasTrack(nativeList)) {
+      order = [...nativeList]; original = [...nativeList];
+    } else {
+      order = [track]; original = [track];
     }
 
-    _originalQueue    = list;
-    _shuffle          = saved ? !!saved.shuffle : false;
-    _repeat           = saved && (saved.repeat === 'all' || saved.repeat === 'one') ? saved.repeat : 'none';
-    _queueLoops       = saved ? !!saved.loop : false;
-    // Fila vinda do nativo já está na ordem de reprodução (embaralhada, se for o caso).
-    _queue            = (_shuffle && !fromNative) ? _shuffled(list, idx) : [...list];
-    _index            = (_shuffle && !fromNative) ? 0 : idx;
+    // Faixas que só o nativo conhece (modo rádio com o app fechado) entram no fim.
+    const inOrder = new Set(order.map(t => t.id));
+    for (const t of nativeList) if (!inOrder.has(t.id)) { order.push(t); inOrder.add(t.id); }
+    const inOrig = new Set(original.map(t => t.id));
+    for (const t of order) if (!inOrig.has(t.id)) original.push(t);
+
+    _originalQueue    = original;
+    _shuffle          = shuffle;
+    _repeat           = repeat;
+    _queueLoops       = loops;
+    _queue            = order;
+    _index            = Math.max(0, order.findIndex(t => t.id === track.id));
+    _manualIds.clear();
     _preloadedTrackId = null;
     _loadedTrackId    = track.id; // já carregada de verdade no nativo
     _pendingResumeTime = 0;       // nada a retomar — já está na posição certa
@@ -398,8 +443,15 @@ const Player = (() => {
       _shuffle           = !!saved.shuffle;
       _repeat            = (saved.repeat === 'all' || saved.repeat === 'one') ? saved.repeat : 'none';
       _queueLoops        = !!saved.loop;
-      _queue             = _shuffle ? _shuffled(list, idx) : [...list];
-      _index             = _shuffle ? 0 : idx;
+      // Aleatório: reaproveita a ordem salva (se ainda vale) em vez de embaralhar de novo.
+      let order = null;
+      if (_shuffle && Array.isArray(saved.order)) {
+        const o = saved.order.map(id => list.find(t => t.id === id)).filter(Boolean);
+        if (o.length === list.length && o.some(t => t.id === saved.trackId)) order = o;
+      }
+      if (order) { _queue = order; _index = order.findIndex(t => t.id === saved.trackId); }
+      else { _queue = _shuffle ? _shuffled(list, idx) : [...list]; _index = _shuffle ? 0 : idx; }
+      _manualIds.clear();
       _preloadedTrackId  = null;
       _loadedTrackId     = null;
       _pendingResumeTime = Math.max(0, saved.time || 0);
@@ -427,36 +479,77 @@ const Player = (() => {
   function getCurrentIndex() { return _index; }
 
   // ── SHUFFLE ───────────────────────────────────
-  function _shuffled(tracks, pinIndex) {
-    const pin   = tracks[pinIndex];
-    const rest  = tracks.filter((_, i) => i !== pinIndex);
-    // Fisher-Yates
-    for (let i = rest.length - 1; i > 0; i--) {
+  function _shuffleArray(arr) {
+    const a = [...arr];
+    for (let i = a.length - 1; i > 0; i--) { // Fisher-Yates
       const j = Math.floor(Math.random() * (i + 1));
-      [rest[i], rest[j]] = [rest[j], rest[i]];
+      [a[i], a[j]] = [a[j], a[i]];
     }
-    return [pin, ...rest];
+    return a;
   }
 
-  function toggleShuffle() {
-    _shuffle = !_shuffle;
-    const current = getCurrentTrack();
+  // Fila embaralhada com a faixa `pinIndex` na frente.
+  function _shuffled(tracks, pinIndex) {
+    if (!tracks.length) return [];
+    if (pinIndex < 0 || pinIndex >= tracks.length) return _shuffleArray(tracks);
+    return [tracks[pinIndex], ..._shuffleArray(tracks.filter((_, i) => i !== pinIndex))];
+  }
+
+  // Quem está na fila "manual" e ainda não tocou (à frente da atual), na ordem.
+  function _pruneManual() {
+    if (!_manualIds.size) return;
+    const ahead = new Set(_queue.slice(_index + 1).map(t => t.id));
+    for (const id of [..._manualIds]) if (!ahead.has(id)) _manualIds.delete(id);
+  }
+  function _manualUpcoming() {
+    _pruneManual();
+    return _queue.slice(_index + 1).filter(t => _manualIds.has(t.id));
+  }
+  // Índice onde entra o próximo "Adicionar à fila": depois das já enfileiradas.
+  function _manualTailIndex() {
+    _pruneManual();
+    let i = _index + 1;
+    while (i < _queue.length && _manualIds.has(_queue[i].id)) i++;
+    return i;
+  }
+
+  // Liga/desliga o aleatório. opts.rebuild=false só troca o modo (usado antes de
+  // carregar uma fila nova, que já nasce embaralhada ou não).
+  function setShuffle(on, opts = {}) {
+    on = !!on;
+    if (on === _shuffle) return _shuffle;
+    _shuffle = on;
+    const cur = getCurrentTrack();
+    if (opts.rebuild === false || !cur) return _shuffle;
+
+    const manual = _manualUpcoming();
+    const manualIds = new Set(manual.map(t => t.id));
 
     if (_shuffle) {
-      _queue = _shuffled(_originalQueue, _originalQueue.indexOf(current));
+      // Enfileiradas na mão continuam logo depois da atual; depois o que ainda
+      // não tocou (embaralhado) e só no fim o que já tocou — sem repetir música
+      // antes de passar por todas.
+      const before = _queue.slice(0, _index);
+      const after  = _queue.slice(_index + 1).filter(t => !manualIds.has(t.id));
+      _originalQueue = [..._queue];
+      _queue = [cur, ...manual, ..._shuffleArray(after), ..._shuffleArray(before)];
       _index = 0;
     } else {
-      _queue = [..._originalQueue];
-      _index = current ? _queue.indexOf(current) : 0;
+      const base = _originalQueue.some(t => t.id === cur.id) ? [..._originalQueue] : [..._originalQueue, cur];
+      const rest = base.filter(t => !manualIds.has(t.id));
+      const ci = rest.findIndex(t => t.id === cur.id);
+      rest.splice(ci + 1, 0, ...manual);
+      _queue = rest;
+      _index = ci;
+      _originalQueue = [..._queue];
     }
 
-    // O player nativo já recebeu as próximas faixas na ordem antiga: sem reenviar,
-    // ligar/desligar o aleatório só mudava a tela e a música seguinte continuava
-    // a mesma. (_afterQueueEdit também salva o estado.)
+    // O nativo já recebeu as próximas faixas na ordem antiga — reenvia.
     _afterQueueEdit();
-
     return _shuffle;
   }
+
+  function toggleShuffle() { return setShuffle(!_shuffle); }
 
   function isShuffle() { return _shuffle; }
 
@@ -464,21 +557,22 @@ const Player = (() => {
   // Cicla: none → all → one → none
   function cycleRepeat() {
     const cycle = { none: 'all', all: 'one', one: 'none' };
-    const before = _repeat;
     _repeat = cycle[_repeat];
 
     if (_useNative) {
-      // O ExoPlayer é quem troca de faixa quando a tela está apagada: precisa saber
-      // do novo modo AGORA. Mexer em 'um' muda também quais faixas vêm depois (no
-      // "repetir uma" a fila nativa só tem a faixa atual), então recarrega a fila.
-      const mode = _repeat === 'one' ? 'one' : (_repeat === 'all' || _queueLoops) ? 'all' : 'none';
-      window.NativeMedia?.setRepeatMode?.(mode);
-      if (before === 'one' || _repeat === 'one') _afterQueueEdit();
-      else _saveResumeState();
+      // O ExoPlayer troca de faixa com a tela apagada: precisa saber do novo modo
+      // AGORA. A janela de faixas que ele carrega também depende do modo (repetir
+      // tudo precisa dar a volta sem duplicar), então reenvia sem corte.
+      window.NativeMedia?.setRepeatMode?.(_nativeRepeatMode());
+      _afterQueueEdit();
     } else {
       _saveResumeState();
     }
     return _repeat;
+  }
+
+  function _nativeRepeatMode() {
+    return _repeat === 'one' ? 'one' : (_repeat === 'all' || _queueLoops) ? 'all' : 'none';
   }
 
   function getRepeat() { return _repeat; }
@@ -627,10 +721,12 @@ const Player = (() => {
       // então é rápido mesmo com várias faixas.
       let upcoming = [];
       let history  = [];
+      const editSeq = _queueEditSeq;
       if (_useNative) {
         _extendQueueForNative(track);
-        const historyIdx  = _peekHistoryIndexes();
-        const upcomingIdx = _peekUpcomingIndexes();
+        const win = _nativeWindowIndexes();
+        const historyIdx  = win.history;
+        const upcomingIdx = win.upcoming;
         const all = [...historyIdx, ...upcomingIdx];
         if (all.length) {
           const resolved = await Promise.allSettled(all.map(idx => _resolveTrackSource(_queue[idx])));
@@ -658,10 +754,13 @@ const Player = (() => {
       // já vêm cobertos dentro de upcoming (_peekUpcomingIndexes dá a
       // volta), mas ainda passamos o modo pra ele saber repetir quando
       // a lista entregue acabar.
-      const repeatMode = _repeat === 'one' ? 'one' : (_repeat === 'all' || _queueLoops) ? 'all' : 'none';
+      const repeatMode = _nativeRepeatMode();
 
       await audio.setSource(source, resumeSeconds, upcoming, repeatMode, history);
       _loadedTrackId = track.id;
+      // Fila editada enquanto carregava: o nativo recebeu a versão antiga — reenvia.
+      if (editSeq === _queueEditSeq) _nativeQueueDirty = false;
+      else _afterQueueEdit();
 
       await audio.play();
       _listeners.onPlay?.(track);
@@ -751,42 +850,48 @@ const Player = (() => {
     return -1; // fim da fila, sem repeat
   }
 
-  // Lista de índices que vêm depois da faixa atual, na ordem em que
-  // tocariam (já considerando repeat/loop) — usada pra deixar o motor
-  // nativo com o RESTO da fila pronto de uma vez (ver _play()), não só
-  // a próxima faixa. É o que permite uma viagem de horas com o app
-  // fechado continuar trocando de música sozinha, sem precisar
-  // desbloquear o telefone a cada faixa. 40 faixas à frente já cobre
-  // umas 2h de música com folga; sem limite, uma biblioteca enorme sem
-  // filtro ficaria resolvendo centenas de URLs à toa a cada troca.
-  const NATIVE_QUEUE_LOOKAHEAD = 40;
+  // O que o motor nativo carrega: faixas ANTES da atual (histórico, pro "anterior"
+  // funcionar no fone/notificação) e DEPOIS (pra trocar de música sozinho com o
+  // app fechado, por horas). Retorna índices da fila do JS.
+  //  - Fila que dá a volta (repetir tudo / playlist) e cabe inteira: manda a fila
+  //    toda, na ordem, e o ExoPlayer dá a volta sozinho. (Antes o histórico ia
+  //    junto E de novo no fim das "próximas": as primeiras músicas tocavam 2x.)
+  //  - Fila grande: janela de 10 antes + 40 depois, completada por
+  //    _topUpNativeWindow() conforme avança.
+  // "Repetir uma" usa a mesma janela: o ExoPlayer repete a atual sozinho e
+  // próxima/anterior continuam indo pras vizinhas.
+  const NATIVE_QUEUE_LOOKAHEAD  = 40;
+  const NATIVE_QUEUE_HISTORY    = 10;
+  const NATIVE_FULL_QUEUE_LIMIT = 60;
+  const NATIVE_TOPUP_THRESHOLD  = 15;
 
-  function _peekUpcomingIndexes(limit = NATIVE_QUEUE_LOOKAHEAD) {
-    if (!_queue.length || _repeat === 'one') return []; // repeat-one: a própria faixa atual já cobre (ver repeatMode nativo)
-    const out = [];
-    let i = _index;
-    for (let n = 0; n < limit; n++) {
-      let next = i + 1;
-      if (next >= _queue.length) {
-        if (_repeat === 'all' || _queueLoops) next = 0;
-        else break; // fim da fila, sem repeat
-      }
-      if (next === _index) break; // já demos a volta completa na fila
-      out.push(next);
-      i = next;
+  function _nativeWindowIndexes() {
+    const n = _queue.length;
+    if (!n || _index < 0 || _index >= n) return { history: [], upcoming: [], complete: false };
+    const loops = _repeat === 'all' || _queueLoops;
+
+    if (loops && n <= NATIVE_FULL_QUEUE_LIMIT) {
+      const history = [], upcoming = [];
+      for (let i = 0; i < _index; i++) history.push(i);
+      for (let i = _index + 1; i < n; i++) upcoming.push(i);
+      return { history, upcoming, complete: true };
     }
-    return out;
-  }
 
-  // Faixas que tocaram ANTES da atual (até 10), em ordem — vão pro nativo
-  // junto com o resto da fila (ver _play) pra "anterior" funcionar lá.
-  const NATIVE_QUEUE_HISTORY = 10;
-
-  function _peekHistoryIndexes(limit = NATIVE_QUEUE_HISTORY) {
-    if (!_queue.length || _repeat === 'one') return [];
-    const out = [];
-    for (let i = _index - 1; i >= 0 && out.length < limit; i--) out.push(i);
-    return out.reverse();
+    const history = [];
+    for (let i = _index - 1; i >= 0 && history.length < NATIVE_QUEUE_HISTORY; i--) history.push(i);
+    history.reverse();
+    const used = new Set(history);
+    used.add(_index);
+    const upcoming = [];
+    let i = _index;
+    while (upcoming.length < NATIVE_QUEUE_LOOKAHEAD) {
+      i++;
+      if (i >= n) { if (!loops) break; i = 0; }
+      if (used.has(i)) break; // deu a volta: nada de duplicar
+      used.add(i);
+      upcoming.push(i);
+    }
+    return { history, upcoming, complete: false };
   }
 
   // Fila aberta (sem repeat nem loop) quase acabando: completa JÁ com faixas
@@ -857,6 +962,11 @@ const Player = (() => {
       return;
     }
 
+    // Fim da fila sem repetir: não volta pra primeira faixa por causa de um erro.
+    if (_index + 1 >= _queue.length && _repeat !== 'all' && !_queueLoops) {
+      _listeners.onError?.(err);
+      return;
+    }
     _index = (_index + 1) % _queue.length;
     _play(skipAttempts + 1);
   }
@@ -891,33 +1001,34 @@ const Player = (() => {
       return;
     }
 
-    // A fila foi editada ("A seguir") enquanto estava pausado: o ExoPlayer
-    // ainda tem a ordem antiga. Recarrega no ponto atual (já toca sozinho).
+    const resume = () => {
+      audio.play()
+        .then(() => _listeners.onPlay?.(track))
+        .catch(err => {
+          console.error('[Player] Erro ao retomar reprodução:', err);
+          _listeners.onError?.(err);
+        });
+
+      // Rede de segurança (só nativo): se o serviço reiniciou e não reabriu a fila
+      // (arquivo apagado, por ex.), o play não faria nada. Se depois de 2 s o
+      // nativo não tem ESTA faixa, carrega do zero.
+      if (_useNative) {
+        setTimeout(async () => {
+          if (_userPaused || getCurrentTrack()?.id !== track.id) return;
+          const st = await window.NativeMedia.nativeGetState({ light: true });
+          if (!st || st.trackId !== track.id) {
+            _loadedTrackId = null;
+            _play(0, { explicit: true, snapshot: _snapshot() });
+          }
+        }, 2000);
+      }
+    };
+
+    // A fila foi editada enquanto pausado: o ExoPlayer ainda tem a ordem antiga.
     if (_useNative && _nativeQueueDirty) {
-      _refreshNativeUpcoming();
-      return;
-    }
-
-    audio.play()
-      .then(() => _listeners.onPlay?.(track))
-      .catch(err => {
-        console.error('[Player] Erro ao retomar reprodução:', err);
-        _listeners.onError?.(err);
-      });
-
-    // Rede de segurança (só nativo): a faixa foi mostrada como "carregada" a
-    // partir do que estava salvo, mas se o serviço reiniciou e não conseguiu
-    // reabrir a fila (arquivo apagado, por ex.), o play não faria nada. Se
-    // depois de 2 s o nativo não tem ESTA faixa, carrega do zero.
-    if (_useNative) {
-      setTimeout(async () => {
-        if (_userPaused || getCurrentTrack()?.id !== track.id) return;
-        const st = await window.NativeMedia.nativeGetState({ light: true });
-        if (!st || st.trackId !== track.id) {
-          _loadedTrackId = null;
-          _play(0, { explicit: true, snapshot: _snapshot() });
-        }
-      }, 2000);
+      _refreshNativeUpcoming({ reload: true }).then(resume, resume);
+    } else {
+      resume();
     }
   }
   function pause() {
@@ -974,10 +1085,12 @@ const Player = (() => {
       }
       _index = idx;
       _loadedTrackId = newId;
+      _pruneManual();
       const track = _queue[idx];
       if (track && !track.isExternal) _addToRecent(track);
       _listeners.onPlay?.(track);
       _saveResumeState();
+      _topUpNativeWindow();
     });
   }
 
@@ -1131,45 +1244,68 @@ const Player = (() => {
   // faixa na ordem antiga com a tela apagada. Recarregar reinicia o
   // buffer (pequeno corte), então só fazemos com a música tocando; se
   // estiver pausada, fica marcado e é refeito no próximo play().
-  let _nativeQueueDirty = false;
-  let _queueRefreshTimer = null;
-
   function _afterQueueEdit() {
     _saveResumeState();
     if (!_useNative) return;
     _nativeQueueDirty = true;
+    _queueEditSeq++;
     clearTimeout(_queueRefreshTimer);
-    _queueRefreshTimer = setTimeout(() => {
-      if (!audio.paused) _refreshNativeUpcoming();
-    }, 700);
+    _queueRefreshTimer = setTimeout(() => _refreshNativeUpcoming({ reload: !audio.paused }), 400);
   }
 
-  async function _refreshNativeUpcoming() {
+  // Reenvia pro ExoPlayer as faixas antes/depois da atual SEM mexer na que está
+  // tocando (sem corte, funciona até pausado). Só se o nativo está mesmo nessa
+  // faixa; senão, e só se opts.reload, recarrega tudo no ponto atual.
+  async function _refreshNativeUpcoming(opts = {}) {
     const track = getCurrentTrack();
     if (!_useNative || !track || _loadedTrackId !== track.id) return;
-    _nativeQueueDirty = false;
     const myLoad = _loadToken;
-    let pos = audio.currentTime || 0;
+    const seq = _queueEditSeq;
     try {
-      // O espelho JS da posição só atualiza a cada ~1 s: pergunta a posição real ao
-      // nativo, senão a música voltava até 1 s ao ligar aleatório/repetir.
+      const win = _nativeWindowIndexes();
+      const resolved = await Promise.allSettled([...win.history, ...win.upcoming].map(i => _resolveTrackSource(_queue[i])));
+      const ok = r => r.status === 'fulfilled';
+      const history  = resolved.slice(0, win.history.length).filter(ok).map(r => r.value);
+      const upcoming = resolved.slice(win.history.length).filter(ok).map(r => r.value);
+      // Trocou de faixa ou editou de novo no meio: a edição nova agenda outra sincronização.
+      if (myLoad !== _loadToken || getCurrentTrack()?.id !== track.id || seq !== _queueEditSeq) return;
+      const repeatMode = _nativeRepeatMode();
+
+      const applied = await window.NativeMedia?.replaceQueueAround?.({ currentId: track.id, history, upcoming, repeatMode });
+      if (seq !== _queueEditSeq) return;
+      if (applied) { _nativeQueueDirty = false; return; }
+
+      if (!opts.reload) { _nativeQueueDirty = true; return; } // pausado: fica pro próximo play()
+      // Fallback: recarrega a fila no ponto atual (pequeno corte; o nativo já começa tocando).
+      let pos = audio.currentTime || 0;
       const live = await window.NativeMedia?.nativeGetState?.({ light: true });
       if (live && typeof live.positionSeconds === 'number') pos = live.positionSeconds;
       const source = await _resolveTrackSource(track);
-      const historyIdx  = _peekHistoryIndexes();
-      const upcomingIdx = _peekUpcomingIndexes();
-      const resolved = await Promise.allSettled([...historyIdx, ...upcomingIdx].map(i => _resolveTrackSource(_queue[i])));
-      const ok = r => r.status === 'fulfilled';
-      const history  = resolved.slice(0, historyIdx.length).filter(ok).map(r => r.value);
-      const upcoming = resolved.slice(historyIdx.length).filter(ok).map(r => r.value);
-      if (myLoad !== _loadToken || getCurrentTrack()?.id !== track.id) return; // usuário trocou de faixa nesse meio tempo
-      const repeatMode = _repeat === 'one' ? 'one' : (_repeat === 'all' || _queueLoops) ? 'all' : 'none';
-      await audio.setSource(source, pos, upcoming, repeatMode, history); // o nativo já começa tocando
+      if (myLoad !== _loadToken || getCurrentTrack()?.id !== track.id) return;
+      await audio.setSource(source, pos, upcoming, repeatMode, history);
+      _nativeQueueDirty = false;
       _listeners.onPlay?.(track);
     } catch (err) {
       _nativeQueueDirty = true; // não deu certo — tenta de novo no próximo play()
       console.warn('[Player] Não foi possível atualizar a fila nativa:', err);
     }
+  }
+
+  // Conforme o ExoPlayer avança sozinho, o que ele tem à frente diminui; quando
+  // restam poucas faixas (e a fila do JS tem mais), completa sem corte.
+  let _topUpBusy = false;
+  async function _topUpNativeWindow() {
+    if (!_useNative || _topUpBusy || !window.NativeMedia?.nativeGetState) return;
+    _topUpBusy = true;
+    try {
+      const want = _nativeWindowIndexes().upcoming.length;
+      const st = await window.NativeMedia.nativeGetState();
+      if (!st || !Array.isArray(st.queue)) return;
+      const remaining = st.queue.length - 1 - (st.index || 0);
+      if (remaining >= Math.min(want, NATIVE_TOPUP_THRESHOLD)) return;
+      await _refreshNativeUpcoming({ reload: false });
+    } catch (_) { /* tenta na próxima troca */ }
+    finally { _topUpBusy = false; }
   }
 
   function _syncOriginalAfterEdit(removedTrack) {
@@ -1180,47 +1316,44 @@ const Player = (() => {
     }
   }
 
-  // Coloca a faixa logo depois da atual. Se já está na fila, MOVE (sem
-  // duplicar). Retorna 'ok' | 'current' (é a que está tocando) | 'empty'.
-  function playNext(track) {
-    if (!track) return 'empty';
-    const cur = getCurrentTrack();
-    if (!cur) {
-      // Nada carregado ainda: vira a fila inteira, só preparada.
-      primeQueue([track], 0);
-      return 'empty';
-    }
-    if (cur.id === track.id) return 'current';
+  // Tira a faixa da fila (se já estava) e devolve se existia; mantém _index certo.
+  function _detach(track) {
     const existing = _queue.findIndex(t => t.id === track.id);
-    if (existing !== -1) {
-      _queue.splice(existing, 1);
-      if (existing < _index) _index--;
-    } else if (_shuffle) {
-      _originalQueue.push(track);
-    }
-    _queue.splice(_index + 1, 0, track);
+    if (existing === -1) return false;
+    _queue.splice(existing, 1);
+    if (existing < _index) _index--;
+    return true;
+  }
+
+  // Põe a faixa na fila manual na posição `at` (calculada ANTES de _detach não vale:
+  // por isso recebe uma função). Faixa nova entra também na fila original.
+  function _enqueue(track, where) {
+    const cur = getCurrentTrack();
+    if (!cur) { primeQueue([track], 0); return 'empty'; }
+    if (cur.id === track.id) return 'current';
+    const existed = _detach(track);
+    if (!existed && _shuffle && !_originalQueue.some(t => t.id === track.id)) _originalQueue.push(track);
+    const at = where === 'next' ? _index + 1 : _manualTailIndex();
+    _queue.splice(at, 0, track);
+    _manualIds.add(track.id);
     _syncOriginalAfterEdit(null);
+    if (!_shuffle && !existed) _originalQueue = [..._queue];
     _afterQueueEdit();
     return 'ok';
   }
 
-  // Coloca a faixa no fim da fila (se já estava, move pro fim).
+  // Logo depois da atual (à frente das que já estavam enfileiradas).
+  // Se já está na fila, MOVE (sem duplicar). Retorna 'ok' | 'current' | 'empty'.
+  function playNext(track) {
+    if (!track) return 'empty';
+    return _enqueue(track, 'next');
+  }
+
+  // No fim da fila MANUAL: depois das que o usuário já enfileirou, mas antes do
+  // resto da lista/aleatório — toca na sua vez, não "nunca".
   function addToQueue(track) {
     if (!track) return 'empty';
-    const cur = getCurrentTrack();
-    if (!cur) { primeQueue([track], 0); return 'empty'; }
-    if (cur.id === track.id) return 'current';
-    const existing = _queue.findIndex(t => t.id === track.id);
-    if (existing !== -1) {
-      _queue.splice(existing, 1);
-      if (existing < _index) _index--;
-    } else if (_shuffle) {
-      _originalQueue.push(track);
-    }
-    _queue.push(track);
-    _syncOriginalAfterEdit(null);
-    _afterQueueEdit();
-    return 'ok';
+    return _enqueue(track, 'queue');
   }
 
   // Move um item DEPOIS da faixa atual (índices da fila de reprodução).
@@ -1239,6 +1372,7 @@ const Player = (() => {
   function removeFromQueue(index) {
     if (index === _index || index < 0 || index >= _queue.length) return false;
     const [removed] = _queue.splice(index, 1);
+    _manualIds.delete(removed.id);
     if (index < _index) _index--;
     _syncOriginalAfterEdit(removed);
     _afterQueueEdit();
@@ -1511,6 +1645,7 @@ const Player = (() => {
 
     // Opções
     toggleShuffle,
+    setShuffle,
     isShuffle,
     cycleRepeat,
     getRepeat,
